@@ -1,0 +1,7 @@
+# ビルド
+
+docker build -t geo-script .
+
+# 実行
+
+docker run --rm -v $(pwd):/app geo-script
