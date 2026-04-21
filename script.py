@@ -1,55 +1,54 @@
 from pathlib import Path
-import geopandas as gpd
-import pandas as pd
 import uuid
 from datetime import datetime
 
-input_dir = Path('./files')
-output_dir = Path('./output')
-output_dir.mkdir(parents=True, exist_ok=True)
+import geopandas as gpd
+import pandas as pd
 
-gdfs = []
+INPUT_DIR = Path("./files")
+OUTPUT_DIR = Path("./output")
+SQL_FILENAME = "infrastructure_geometries_insert.sql"
 
-for shp_file in input_dir.glob('*Stream.shp'):
-    try:
-        print(f"Reading {shp_file.name}...")
-        gdf = gpd.read_file(shp_file)
+SHP_PATTERN = "*Stream.shp"
+REQUIRED_COLUMN = "W05_004"
+COLUMNS_TO_KEEP = ["W05_002", "W05_004", "geometry"]
 
-        # CRS未定義なら JGD2000 を仮定
-        if gdf.crs is None:
-            print(f"  No CRS found. Assuming EPSG:4612 (JGD2000)")
-            gdf = gdf.set_crs(epsg=4612)
-        print(gdf.crs)
-        # 必要カラムチェック
-        if 'W05_004' not in gdf.columns:
-            print(f"  Skipped: 'W05_004' column not found.")
-            continue
+SOURCE_CRS = 4612  # JGD2000
+OUTPUT_CRS = 4326  # WGS84
 
-        # カラム整理
-        gdf = gdf[['W05_002', 'W05_004', 'geometry']]
-        gdfs.append(gdf)
+USER_ID = "22222222-2222-2222-2222-222222222222"
+CATEGORY = 1
 
-    except Exception as e:
-        print(f"  Error reading {shp_file.name}: {e}")
 
-# 結合処理
-if gdfs:
-    combined_gdf = gpd.GeoDataFrame(pd.concat(gdfs, ignore_index=True), crs=4612)
+def load_shapefiles(input_dir: Path) -> list[gpd.GeoDataFrame]:
+    gdfs: list[gpd.GeoDataFrame] = []
+    for shp_file in input_dir.glob(SHP_PATTERN):
+        try:
+            print(f"Reading {shp_file.name}...")
+            gdf = gpd.read_file(shp_file)
 
-    # GeoJSON保存用にEPSG:4326（WGS84）へ変換
-    combined_gdf = combined_gdf.to_crs(epsg=4326)
+            if gdf.crs is None:
+                print(f"  No CRS found. Assuming EPSG:{SOURCE_CRS} (JGD2000)")
+                gdf = gdf.set_crs(epsg=SOURCE_CRS)
+            print(f"  CRS: {gdf.crs}")
 
-    # SQL生成処理（全レコード出力、user_id指定可）
-    user_id = '22222222-2222-2222-2222-222222222222'  # 必要に応じて変更
-    now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    sql_lines = []
-    for _, row in combined_gdf.iterrows():
-        id_ = str(uuid.uuid4())
-        category = 1
-        code = row['W05_002']
-        name = row['W05_004'].replace("'", "''")
-        wkt = row['geometry'].wkt
-        sql = f"""INSERT INTO infrastructure_geometries (
+            if REQUIRED_COLUMN not in gdf.columns:
+                print(f"  Skipped: '{REQUIRED_COLUMN}' column not found.")
+                continue
+
+            gdf = gdf[COLUMNS_TO_KEEP]
+            gdfs.append(gdf)
+        except Exception as e:
+            print(f"  Error reading {shp_file.name}: {e}")
+    return gdfs
+
+
+def build_insert_sql(row: pd.Series, user_id: str, now: str) -> str:
+    id_ = str(uuid.uuid4())
+    code = row["W05_002"]
+    name = row["W05_004"].replace("'", "''")
+    wkt = row["geometry"].wkt
+    return f"""INSERT INTO infrastructure_geometries (
   id,
   group_code,
   category,
@@ -64,9 +63,9 @@ if gdfs:
 ) VALUES (
   '{id_}',
   {code},
-  {category},
+  {CATEGORY},
   '{name}',
-  ST_SetSRID(ST_GeomFromText('{wkt}'), 4326),
+  ST_SetSRID(ST_GeomFromText('{wkt}'), {OUTPUT_CRS}),
   '{now}',
   '{user_id}',
   '{now}',
@@ -74,10 +73,28 @@ if gdfs:
   NULL,
   NULL
 );"""
-        sql_lines.append(sql)
-    sql_output_path = output_dir / "infrastructure_geometries_insert.sql"
-    with open(sql_output_path, 'w', encoding='utf-8') as f:
-        f.write('\n'.join(sql_lines))
-    print(f"✅ 全レコード分のSQL insert文を {sql_output_path} に出力しました。")
-else:
-    print("⚠️ No valid Stream shapefiles found.")
+
+
+def generate_sql_file(gdf: gpd.GeoDataFrame, output_path: Path) -> None:
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    sql_lines = [build_insert_sql(row, USER_ID, now) for _, row in gdf.iterrows()]
+    output_path.write_text("\n".join(sql_lines), encoding="utf-8")
+    print(f"SQL insert文を {output_path} に出力しました。({len(sql_lines)}件)")
+
+
+def main() -> None:
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    gdfs = load_shapefiles(INPUT_DIR)
+    if not gdfs:
+        print("No valid Stream shapefiles found.")
+        return
+
+    combined = gpd.GeoDataFrame(pd.concat(gdfs, ignore_index=True), crs=SOURCE_CRS)
+    combined = combined.to_crs(epsg=OUTPUT_CRS)
+
+    generate_sql_file(combined, OUTPUT_DIR / SQL_FILENAME)
+
+
+if __name__ == "__main__":
+    main()
